@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LSS Einsatzhelfer – per Klick alarmieren (Beta)
 // @namespace    local.lss.einsatzhelfer
-// @version      0.5.2
+// @version      0.5.3
 // @author       User2k07
 // @homepageURL  https://github.com/User2k07/lss-einsatzhelfer
 // @supportURL   https://github.com/User2k07/lss-einsatzhelfer/issues
@@ -17,7 +17,7 @@
 (() => {
     'use strict';
     const MIN_CHANCE = 50;
-    const SCRIPT_VERSION = '0.5.2';
+    const SCRIPT_VERSION = '0.5.3';
     const SETTINGS_KEY = 'lss-einsatzhelfer.settings.v1';
     const DEFAULT_SETTINGS = { beginner: true, queued: true, minChance: MIN_CHANCE, partial: true, autoCheck: true, hotkeys: true, missingText: true, listButtons: true, eventHint: true, speechHelper: true, speechAutoNext: true };
     // Einsatzkatalog ändert sich selten: gekürzt im localStorage; unbekannter Einsatztyp lädt sofort neu.
@@ -1023,7 +1023,8 @@
                   #lss-einsatzhelfer-settings button[type=submit] { background:#21713b;color:white;border-color:#21713b; }
                 </style>
                 <h2 id="lss-settings-heading" style="font-size:21px;margin:0">Einsatzhelfer · Einstellungen</h2>
-                <p style="margin:6px 0 12px;color:#526b7b">Gilt für deine Einsatzfenster in diesem Browser.</p>
+                <p style="margin:6px 0 12px;color:#526b7b">Gilt für deine Einsatzfenster in diesem Browser.<br>
+                  <span id="lss-settings-version" style="display:inline-block;margin-top:4px;padding:1px 8px;border-radius:10px;background:#e3ecf1;color:#173649;font-size:12px;font-weight:600">Version ${SCRIPT_VERSION}</span></p>
                 <p><button type="button" id="lss-settings-aao">📋 Einsatz-AAO verwalten …</button></p>
                 <small>Pro Einsatzart festlegen, welche Fahrzeuge der Helfer schickt. Nicht angepasste Einsätze laufen automatisch wie bisher.</small>
                 <form>
