@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         LSS Einsatzhelfer – per Klick alarmieren (Beta)
 // @namespace    local.lss.einsatzhelfer
-// @version      0.5.3
+// @version      0.7.0
 // @author       User2k07
 // @homepageURL  https://github.com/User2k07/lss-einsatzhelfer
 // @supportURL   https://github.com/User2k07/lss-einsatzhelfer/issues
@@ -17,7 +17,7 @@
 (() => {
     'use strict';
     const MIN_CHANCE = 50;
-    const SCRIPT_VERSION = '0.5.3';
+    const SCRIPT_VERSION = '0.7.0';
     const SETTINGS_KEY = 'lss-einsatzhelfer.settings.v1';
     const DEFAULT_SETTINGS = { beginner: true, queued: true, minChance: MIN_CHANCE, partial: true, autoCheck: true, hotkeys: true, missingText: true, listButtons: true, eventHint: true, speechHelper: true, speechAutoNext: true };
     // Einsatzkatalog ändert sich selten: gekürzt im localStorage; unbekannter Einsatztyp lädt sofort neu.
@@ -25,11 +25,12 @@
     const MISSION_CACHE_TTL = 6 * 60 * 60 * 1000;
     // Fahrzeugbestand zwischenspeichern; der Status kommt ohnehin aus der Einsatzliste (fms-Attribut).
     // Ab 45 s Alter wird im Hintergrund erneuert, ohne die Alarmierung warten zu lassen.
-    const VEHICLE_CACHE_KEY = 'lss-einsatzhelfer.vehicles.v1';
+    const VEHICLE_CACHE_KEY = 'lss-einsatzhelfer.vehicles.v2';
     const VEHICLE_DIRTY_KEY = 'lss-einsatzhelfer.vehicles.dirty.v1';
     const VEHICLE_CACHE_TTL = 5 * 60 * 1000;
     const VEHICLE_REFRESH_AFTER = 45 * 1000;
-    const VEHICLE_FIELDS = ['id', 'vehicle_type', 'fms_real', 'queued_mission_id', 'target_type', 'target_id'];
+    const VEHICLE_FIELDS = ['id', 'vehicle_type', 'fms_real', 'queued_mission_id', 'target_type', 'target_id',
+        'building_id', 'tractive_vehicle_id', 'tractive_random'];
     const FIRE_STATION_CACHE_KEY = 'lss-einsatzhelfer.fire-stations.v1';
     const FIRE_STATION_CACHE_TTL = 60 * 60 * 1000;
 
@@ -303,6 +304,10 @@
         // der Anh Tierrettung (186) bleibt wie alle Anhänger außen vor.
         animal_rescue: ['GW-Tierrettung', [185]],
         ventilation: ['GW-Lüfter', [114]],
+        // Netzersatzanlagen: Anhänger/AB, werden mit passendem freiem Zugfahrzeug alarmiert (siehe TOWING).
+        // NEA 200 zählt laut Spiel auch als NEA 50; reine NEA 50 werden bevorzugt (Reihenfolge).
+        energy_supply: ['NEA 50', [110, 111, 175, 179, 112, 113]],
+        energy_supply_2: ['NEA 200', [112, 113, 180]],
         oneof_fire_engine_or_rescue: ['LF oder RW', [...LF, 4]],
         oneof_tree_fire_mtw_rescue: ['LF, MTW oder RW', [...LF, 36, 4]],
         small_oil_firetruck: ['Löschfahrzeug (oder HLF)', LF],
@@ -327,6 +332,62 @@
     // sind, werden vom Helfer aber nicht selbst alarmiert (keine Zugfahrzeugprüfung).
     const TRAILERS = [43, 44, 47, 48, 49, 54, 62, 66, 67, 68, 70, 71, 77, 78, 92, 96, 101, 102, 108, 110, 111, 112, 113, 115, 116,
         117, 119, 132, 136, 141, 142, 143, 146, 155, 164, 168, 169, 170, 174, 175, 178, 179, 180, 183, 186, 191, 192];
+    // Anhänger, die der Helfer mit Zugfahrzeug alarmieren darf → mögliche Zugfahrzeug-Typen (laut LSSM-Fahrzeugliste).
+    // Im Einsatzfenster gelten vorrangig die Angaben des Spiels an der Checkbox (tractive_vehicle_id/possible_tractive).
+    const NEA_FW_TRACTIVE = [90, 4, 27, 53, 104, 105, 6, 8, 9, 15, 16, 18, 21, 22];
+    const TOWING = {
+        110: [41], // NEA 50 (THW) – MzGW (FGr N)
+        111: NEA_FW_TRACTIVE, // NEA 50 (Feuerwehr)
+        112: [122], // NEA 200 (THW) – LKW 7 Lbw (FGr E)
+        113: NEA_FW_TRACTIVE, // NEA 200 (Feuerwehr)
+        175: [172], // Anh NEA 50 (SEG) – LKW Technik (Notstrom)
+        179: [46], // AB-NEA 50 – WLF
+        180: [46], // AB-NEA 200 – WLF
+    };
+    const isTowable = type => Object.hasOwn(TOWING, type);
+
+    const boxAttr = (v, name) => v.box?.getAttribute?.(name) ?? null;
+    function vehicleFms(v) {
+        const raw = boxAttr(v, 'fms');
+        return raw != null && raw !== '' ? Number(raw) : v.state;
+    }
+    function vehicleBuilding(v) {
+        const raw = boxAttr(v, 'building_id') ?? v.buildingId;
+        return raw == null || raw === '' ? null : String(raw);
+    }
+
+    // Zugfahrzeug wie das Spiel bestimmen (missionAlarmTrailerCheck): festes Zugfahrzeug, sonst „zufällig“ = erstes freies
+    // Fahrzeug (Status 2) der möglichen Typen in Typ-Reihenfolge, auf derselben Wache (oder überall, falls erlaubt).
+    // So hakt der Helfer dasselbe Zugfahrzeug an, das das Spiel für den Anhänger reserviert.
+    function findTractor(trailer, available, reserved) {
+        if (!isTowable(trailer.type) || trailer.mode !== 'immediate' || vehicleFms(trailer) !== 2) return null;
+        const free = v => v.id !== trailer.id && !TRAILERS.includes(v.type) && v.mode === 'immediate' && vehicleFms(v) === 2 &&
+            !reserved.has(v.id) && [null, '', '0'].includes(boxAttr(v, 'trailer_vehicle_id'));
+        const randomAttr = boxAttr(trailer, 'tractive_random');
+        const fixedRaw = boxAttr(trailer, 'tractive_vehicle_id') ?? trailer.tractiveId;
+        const fixedId = fixedRaw == null || ['', '0'].includes(String(fixedRaw)) ? null : String(fixedRaw);
+        const random = randomAttr != null ? randomAttr === '1' : (trailer.tractiveRandom != null ? Boolean(Number(trailer.tractiveRandom)) : !fixedId);
+        if (!random) return fixedId ? available.find(v => v.id === fixedId && free(v)) || null : null;
+        let possible = TOWING[trailer.type];
+        try {
+            const parsed = JSON.parse(boxAttr(trailer, 'possible_tractive') || 'null');
+            if (Array.isArray(parsed) && parsed.length) possible = parsed.map(Number).filter(Number.isInteger);
+        } catch { /* Liste aus LSSM */ }
+        const building = vehicleBuilding(trailer);
+        const anyBuilding = boxAttr(trailer, 'tractive_building_random') === '1';
+        for (const type of possible) {
+            const ofType = available.filter(v => v.type === type && free(v));
+            const same = building != null && ofType.find(v => vehicleBuilding(v) === building);
+            if (same) return same;
+            if (anyBuilding && ofType.length) return ofType[0];
+        }
+        return null;
+    }
+
+    function vehicleName(v) {
+        const text = v.box?.closest?.('tr')?.querySelector?.('a[href^="/vehicles/"]')?.textContent?.trim();
+        return text || `Fzg. ${v.id}`;
+    }
 
     // Anzeigenamen der roten Meldung „Fehlende Fahrzeuge“ → Fahrzeugtypen, die das Spiel dafür zählt.
     // Übernommen aus LSSM (extendedCallWindow/i18n/de_DE.json, enhancedMissingVehicles.vehiclesByRequirement).
@@ -879,6 +940,8 @@
         const missing = [];
         const used = new Set(assigned.map(v => v.id));
         const covered = [...assigned];
+        // Anhänger-Zuordnungen einer früheren Planung verwerfen.
+        for (const v of available) { delete v.towing; delete v.towedBy; }
         // Bei den LF/RW-Sonderregeln deckt ein HLF beide Rollen ab. Innerhalb derselben
         // Verfügbarkeitsgruppe bevorzugen, solange noch beide Rollen fehlen.
         const preferHLF = ((needed.small_oil_firetruck && needed.small_oil_rescue) ||
@@ -894,17 +957,39 @@
             combinedScore(b) - combinedScore(a)) : available;
         // Engere Anforderungen zuerst. HLF zählt gleichzeitig als LF und RW.
         const entries = Object.entries(needed).sort((a, b) => TYPES[a[0]][1].length - TYPES[b[0]][1].length);
+        // Zugfahrzeuge, die schon für einen Anhänger dieser Planung reserviert sind.
+        const reserved = new Set();
         for (const [key, amount] of entries) {
             // types: zählt als Deckung (auch Anhänger vor Ort/auf Anfahrt); pickTypes: darf der Helfer alarmieren.
             const [label, types, pickTypes = types] = TYPES[key];
             let deficit = Math.max(0, amount - covered.filter(v => types.includes(v.type) || v.cargoRole === key).length);
-            for (const vehicle of candidates) {
+            // Bei Anhänger-Anforderungen (NEA) die bevorzugten Typen zuerst (z. B. NEA 50 vor NEA 200).
+            const towed = pickTypes.some(isTowable);
+            const rank = v => Number(v.mode === 'queued') * 1000 + (pickTypes.includes(v.type) ? pickTypes.indexOf(v.type) : 999);
+            const pool = towed ? [...candidates].sort((a, b) => rank(a) - rank(b)) : candidates;
+            for (const vehicle of pool) {
                 if (!deficit) break;
                 if (used.has(vehicle.id) || !(pickTypes.includes(vehicle.type) || vehicle.cargoRole === key)) continue;
+                // Anhänger nur mit freiem Zugfahrzeug; das Zugfahrzeug wird mit alarmiert und zählt selbst mit.
+                let tractor = null;
+                if (TRAILERS.includes(vehicle.type)) {
+                    tractor = findTractor(vehicle, available, reserved);
+                    if (!tractor) continue;
+                    reserved.add(tractor.id);
+                }
                 used.add(vehicle.id);
                 chosen.push(vehicle);
                 covered.push(vehicle);
                 deficit--;
+                if (tractor) {
+                    vehicle.towedBy = tractor.id;
+                    if (!used.has(tractor.id)) {
+                        tractor.towing = vehicle.id;
+                        used.add(tractor.id);
+                        chosen.push(tractor);
+                        covered.push(tractor);
+                    }
+                }
             }
             if (deficit) missing.push(`${label}: ${deficit}`);
         }
@@ -1025,7 +1110,7 @@
                 <h2 id="lss-settings-heading" style="font-size:21px;margin:0">Einsatzhelfer · Einstellungen</h2>
                 <p style="margin:6px 0 12px;color:#526b7b">Gilt für deine Einsatzfenster in diesem Browser.<br>
                   <span id="lss-settings-version" style="display:inline-block;margin-top:4px;padding:1px 8px;border-radius:10px;background:#e3ecf1;color:#173649;font-size:12px;font-weight:600">Version ${SCRIPT_VERSION}</span></p>
-                <p><button type="button" id="lss-settings-aao">📋 Einsatz-AAO verwalten …</button></p>
+                <p style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" id="lss-settings-aao">📋 Einsatz-AAO verwalten …</button><button type="button" id="lss-settings-stats">📊 Statistik</button></p>
                 <small>Pro Einsatzart festlegen, welche Fahrzeuge der Helfer schickt. Nicht angepasste Einsätze laufen automatisch wie bisher.</small>
                 <form>
                   <label for="lss-settings-beginner">Anfängerregeln</label>
@@ -1091,6 +1176,10 @@
             });
             dialog.addEventListener('focusin', updateEventReset);
             updateEventReset();
+            dialog.querySelector('#lss-settings-stats').addEventListener('click', () => {
+                dialog.close();
+                openStatistics(document);
+            });
             dialog.querySelector('#lss-settings-aao').addEventListener('click', () => {
                 dialog.close();
                 openAaoManager(document);
@@ -1139,6 +1228,269 @@
         if (attach()) return;
         const observer = new MutationObserver(() => { if (attach()) observer.disconnect(); });
         observer.observe(document.body, { childList: true, subtree: true });
+    }
+
+    // ---- Statistik ----
+    // Gebäudetypen (laut LSSM-Gebäudeliste) → [Name, Bereich].
+    const BUILDING_TYPES = {
+        0: ['Feuerwache', 'Feuerwehr'], 1: ['Feuerwehrschule', 'Feuerwehr'], 2: ['Rettungswache', 'Rettungsdienst'],
+        3: ['Rettungsschule', 'Rettungsdienst'], 4: ['Krankenhaus', 'Krankenhäuser'], 5: ['Rettungshubschrauber-Station', 'Rettungsdienst'],
+        6: ['Polizeiwache', 'Polizei'], 7: ['Leitstelle', 'Leitstellen'], 8: ['Polizeischule', 'Polizei'], 9: ['THW-Ortsverband', 'THW'],
+        10: ['THW-Bundesschule', 'THW'], 11: ['Bereitschaftspolizei', 'Polizei'], 12: ['Schnelleinsatzgruppe (SEG)', 'Rettungsdienst'],
+        13: ['Polizeihubschrauberstation', 'Polizei'], 14: ['Bereitstellungsraum', 'Sonstiges'], 15: ['Wasserrettung', 'Rettungsdienst'],
+        16: ['Verbandszellen', 'Polizei'], 17: ['Polizei-Sondereinheiten', 'Polizei'], 18: ['Feuerwache (Kleinwache)', 'Feuerwehr'],
+        19: ['Polizeiwache (Kleinwache)', 'Polizei'], 20: ['Rettungswache (Kleinwache)', 'Rettungsdienst'],
+        21: ['Rettungshundestaffel', 'Rettungsdienst'], 22: ['Großer Komplex', 'Sonstiges'], 23: ['Kleiner Komplex', 'Sonstiges'],
+        24: ['Reiterstaffel', 'Polizei'], 25: ['Bergrettungswache', 'Rettungsdienst'], 26: ['Seenotrettungswache', 'Seenotrettung'],
+        27: ['Schule für Seefahrt und Seenotrettung', 'Seenotrettung'], 28: ['Hubschrauberstation (Seenotrettung)', 'Seenotrettung'],
+        29: ['Autobahnpolizei', 'Polizei'],
+    };
+    const SCHOOL_TYPES = { 1: 'Feuerwehr', 3: 'Rettungsdienst', 8: 'Polizei', 10: 'THW', 27: 'Seenotrettung' };
+    const ORG_ORDER = ['Feuerwehr', 'Rettungsdienst', 'Polizei', 'THW', 'Seenotrettung', 'Krankenhäuser', 'Leitstellen', 'Sonstiges'];
+    const ORG_ICONS = { Feuerwehr: '🚒', Rettungsdienst: '🚑', Polizei: '🚓', THW: '🛠️', Seenotrettung: '⚓', 'Krankenhäuser': '🏥', Leitstellen: '🎧', Sonstiges: '🏗️' };
+    const FMS_LABELS = { 1: 'Frei (Funk)', 2: 'Frei (Wache)', 3: 'Anfahrt', 4: 'Am Einsatz', 5: 'Sprechwunsch', 6: 'Außer Dienst', 7: 'Transport', 8: 'Am Transportziel' };
+    // Kategorien der Tagesübersicht (angelehnt an LSSM dailyCreditsSummary).
+    const CREDIT_CATEGORIES = [
+        ['Fahrzeuge & Ausrüstung', /Fahrzeug (gekauft|umgerüstet)|Ausrüstung gekauft/u],
+        ['Gebäude & Ausbau', /Gebäude gebaut|Rückerstattung Gebäude|Gebäude abgerissen|Wache (erweitert|ausgebaut)|Abbrechen:|Spezialisierung (abgebrochen|gebaut)|Gebäudekomplex/u],
+        ['Ausbildung', /Ausbildung( fremdes)? Personal|Lehrgang/u],
+        ['Patienten', /Patienten Behandlung|Krankenhaus - Verbandseinlieferung/u],
+        ['Gefangene', /Gefangenen? transportiert|Polizei - Verbandseinlieferung/u],
+        ['Verbandseinsätze', /^\[Verband\]/u],
+        ['Aufgaben & Boni', /Erfüllte Aufgabe|Täglicher Login-Bonus|Belohnung für das Verbands-Event/u],
+    ];
+    const OTHER_CREDITS = 'Einsätze & Sonstiges';
+
+    const creditNumber = text => {
+        const match = String(text ?? '').replace(/[.\s ]/g, '').match(/[-−–]?\d+/);
+        return match ? Number(match[0].replace(/[−–]/, '-')) : 0;
+    };
+
+    // Tagesübersicht /credits/daily: Spalten Gesamt | Durchschnitt | Anzahl | Beschreibung.
+    function parseDailyCredits(html, Parser = DOMParser) {
+        const doc = new Parser().parseFromString(html, 'text/html');
+        const rows = [...doc.querySelectorAll('#daily_table tbody tr')];
+        if (!doc.querySelector('#daily_table')) return null;
+        return rows.map(row => ({
+            total: creditNumber(row.children[0]?.textContent), amount: creditNumber(row.children[2]?.textContent),
+            desc: (row.children[3]?.textContent || '').trim(),
+        })).filter(row => row.desc);
+    }
+
+    function summarizeDaily(rows) {
+        if (!rows) return null;
+        const categories = new Map();
+        let income = 0, expenses = 0;
+        for (const row of rows) {
+            if (row.total > 0) income += row.total; else expenses += row.total;
+            const name = CREDIT_CATEGORIES.find(([, re]) => re.test(row.desc))?.[0] || OTHER_CREDITS;
+            const entry = categories.get(name) || { name, total: 0, amount: 0 };
+            entry.total += row.total; entry.amount += row.amount;
+            categories.set(name, entry);
+        }
+        const top = [...rows].filter(r => r.total > 0).sort((a, b) => b.total - a.total).slice(0, 5);
+        return { income, expenses, net: income + expenses, categories: [...categories.values()].sort((a, b) => Math.abs(b.total) - Math.abs(a.total)), top };
+    }
+
+    function computeStats({ buildings = [], vehicles = [], user = null, daily = null } = {}) {
+        const orgs = Object.fromEntries(ORG_ORDER.map(name => [name, { name, buildings: 0, personnel: 0, target: 0, vehicles: 0 }]));
+        const perType = new Map();
+        const buildingOrg = new Map();
+        const vehicleCount = new Map();
+        for (const v of vehicles) vehicleCount.set(String(v.building_id), (vehicleCount.get(String(v.building_id)) || 0) + 1);
+        const totals = { buildings: buildings.length, personnel: 0, target: 0, hiring: 0, extensionsBuilt: 0, extensionsBuilding: 0,
+            disabled: 0, small: 0, shared: 0, beds: 0, cells: 0, classrooms: 0 };
+        const schools = new Map();
+        let biggest = null, mostVehicles = null;
+        for (const b of buildings) {
+            const type = Number(b.building_type);
+            const [caption, org] = BUILDING_TYPES[type] || [`Gebäudetyp ${type}`, 'Sonstiges'];
+            buildingOrg.set(String(b.id), org);
+            const personnel = Number(b.personal_count) || 0;
+            const target = Number(b.personal_count_target) || 0;
+            const exts = Array.isArray(b.extensions) ? b.extensions : [];
+            const built = exts.filter(e => e.available !== false);
+            const building = exts.length - built.length;
+            const t = perType.get(type) || { type, caption, org, count: 0, personnel: 0, extensions: 0, list: [] };
+            t.count++; t.personnel += personnel; t.extensions += built.length;
+            const nVehicles = vehicleCount.get(String(b.id)) || 0;
+            t.list.push({ id: b.id, caption: String(b.caption || caption), personnel, target, extensions: built.length, building, vehicles: nVehicles, enabled: b.enabled !== false });
+            perType.set(type, t);
+            const o = orgs[org] || orgs.Sonstiges;
+            o.buildings++; o.personnel += personnel; o.target += target;
+            totals.personnel += personnel; totals.target += target;
+            if (Number(b.hiring_phase) > 0) totals.hiring++;
+            totals.extensionsBuilt += built.length; totals.extensionsBuilding += building;
+            if (b.enabled === false) totals.disabled++;
+            if (b.small_building) totals.small++;
+            if (b.is_alliance_shared) totals.shared++;
+            if (type === 4) totals.beds += 10 + (built.some(e => /Großkrankenhaus/.test(e.caption)) ? 10 : 0);
+            totals.cells += (type === 16 ? 1 : 0) + built.filter(e => /^Zelle/.test(e.caption)).length +
+                10 * built.filter(e => /Großgewahrsam/.test(e.caption)).length;
+            if (SCHOOL_TYPES[type]) {
+                const rooms = 1 + built.filter(e => /Klassenraum/.test(e.caption)).length;
+                const s = schools.get(type) || { name: SCHOOL_TYPES[type], caption, count: 0, classrooms: 0 };
+                s.count++; s.classrooms += rooms; totals.classrooms += rooms;
+                schools.set(type, s);
+            }
+            if (!biggest || personnel > biggest.personnel) biggest = { caption: String(b.caption || caption), personnel };
+            if (!mostVehicles || nVehicles > mostVehicles.vehicles) mostVehicles = { caption: String(b.caption || caption), vehicles: nVehicles };
+        }
+        const status = {};
+        let trailers = 0;
+        for (const v of vehicles) {
+            const fms = Number(v.fms_real ?? v.fms_show);
+            status[fms] = (status[fms] || 0) + 1;
+            const org = buildingOrg.get(String(v.building_id));
+            if (org) orgs[org].vehicles++;
+            if (TRAILERS.includes(Number(v.vehicle_type))) trailers++;
+        }
+        const stations = buildings.filter(b => ![1, 3, 4, 7, 8, 10, 14, 22, 23, 27].includes(Number(b.building_type))).length;
+        return {
+            user, totals, stations,
+            orgs: ORG_ORDER.map(name => orgs[name]).filter(o => o.buildings || o.vehicles),
+            types: [...perType.values()].sort((a, b) => b.count - a.count || a.caption.localeCompare(b.caption, 'de')),
+            schools: [...schools.values()],
+            vehicles: { total: vehicles.length, status, trailers },
+            fun: { biggest: biggest?.personnel ? biggest : null, mostVehicles: mostVehicles?.vehicles ? mostVehicles : null,
+                avgPersonnel: stations ? Math.round(totals.personnel / Math.max(1, stations)) : 0,
+                vehiclesPerStation: stations ? Math.round(vehicles.length / stations * 10) / 10 : 0 },
+            daily: summarizeDaily(daily),
+        };
+    }
+
+    async function loadStatsData() {
+        const json = async url => {
+            const response = await fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+            if (!response.ok) throw Error(`${url}: HTTP ${response.status}`);
+            return response.json();
+        };
+        const settle = promise => promise.then(value => ({ value }), error => ({ error }));
+        const [buildings, vehicles, user, daily] = await Promise.all([
+            settle(json('/api/buildings')),
+            settle(json('/api/vehicles')),
+            settle(json('/api/userinfo').catch(() => json('/api/credits'))),
+            settle(fetch('/credits/daily', { credentials: 'same-origin' }).then(r => { if (!r.ok) throw Error(`HTTP ${r.status}`); return r.text(); }).then(html => parseDailyCredits(html))),
+        ]);
+        const errors = [['Gebäude', buildings], ['Fahrzeuge', vehicles], ['Credits', user], ['Tagesübersicht', daily]]
+            .filter(([, r]) => r.error || r.value == null).map(([name]) => name);
+        return {
+            stats: computeStats({
+                buildings: Array.isArray(buildings.value) ? buildings.value : [],
+                vehicles: Array.isArray(vehicles.value) ? vehicles.value : Array.isArray(vehicles.value?.result) ? vehicles.value.result : [],
+                user: user.value || null, daily: daily.value || null,
+            }),
+            errors,
+        };
+    }
+
+    const fmt = n => Number(n || 0).toLocaleString('de-DE');
+
+    function renderStats(doc, body, { stats: s, errors }) {
+        const card = (icon, label, value, sub = '', color = '#173649') => el(doc, 'div', { style: 'flex:1 1 140px;padding:10px 12px;border:1px solid #d4e1e8;border-radius:10px;background:#f7fafc' },
+            el(doc, 'div', { style: 'font-size:12px;color:#526b7b' }, `${icon} ${label}`),
+            el(doc, 'div', { style: `font-size:22px;font-weight:700;color:${color}` }, value),
+            sub ? el(doc, 'div', { style: 'font-size:12px;color:#526b7b' }, sub) : '');
+        const section = (title, ...children) => el(doc, 'section', { style: 'margin-top:16px' },
+            el(doc, 'h3', { style: 'font-size:15px;margin:0 0 6px;border-bottom:1px solid #e3ecf1;padding-bottom:3px' }, title), ...children);
+        const bars = (rows, max, textWidth = 120) => el(doc, 'div', {}, ...rows.map(([label, value, text, color = '#2f7fb0']) => el(doc, 'div', { style: 'display:flex;align-items:center;gap:8px;margin:3px 0;font-size:13px' },
+            el(doc, 'span', { style: 'flex:0 0 190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', title: label }, label),
+            el(doc, 'span', { style: 'flex:1;height:10px;background:#eef3f6;border-radius:5px;overflow:hidden' },
+                el(doc, 'span', { style: `display:block;height:100%;width:${max ? Math.max(2, Math.round(Math.abs(value) / max * 100)) : 0}%;background:${color}` })),
+            el(doc, 'span', { style: `flex:0 0 ${textWidth}px;text-align:right;font-variant-numeric:tabular-nums` }, text ?? fmt(value)))));
+        body.replaceChildren();
+        if (errors.length) body.append(el(doc, 'p', { style: 'color:#9a3412;margin:4px 0' }, `Nicht geladen: ${errors.join(', ')} – die übrigen Werte stimmen trotzdem.`));
+        const u = s.user;
+        if (u) body.append(el(doc, 'p', { style: 'margin:2px 0 8px;color:#526b7b' },
+            `${u.user_name || ''}${u.user_level_title ? ` · ${u.user_level_title}` : ''}${u.user_toplist_position ? ` · Platz ${fmt(u.user_toplist_position)} der Toplist` : ''}`));
+        const cards = el(doc, 'div', { style: 'display:flex;flex-wrap:wrap;gap:8px' });
+        if (u) cards.append(card('💰', 'Credits', fmt(u.credits_user_current), `insgesamt verdient: ${fmt(u.credits_user_total)}`));
+        if (u?.coins_user_current != null) cards.append(card('🪙', 'Coins', fmt(u.coins_user_current)));
+        cards.append(card('🏢', 'Gebäude', fmt(s.totals.buildings), `davon ${fmt(s.stations)} Wachen`),
+            card('👥', 'Personal', fmt(s.totals.personnel), s.totals.hiring ? `${fmt(s.totals.hiring)} Gebäude werben gerade an` : ''),
+            card('🚒', 'Fahrzeuge', fmt(s.vehicles.total), s.vehicles.trailers ? `davon ${fmt(s.vehicles.trailers)} Anhänger/AB` : ''));
+        if (s.daily) cards.append(card('📈', 'Einnahmen heute', fmt(s.daily.income), '', '#21713b'),
+            card('📉', 'Ausgaben heute', fmt(-s.daily.expenses), '', '#b42318'),
+            card('🧮', 'Bilanz heute', `${s.daily.net >= 0 ? '+' : ''}${fmt(s.daily.net)}`, '', s.daily.net >= 0 ? '#21713b' : '#b42318'));
+        body.append(cards);
+
+        if (s.orgs.length) {
+            const max = Math.max(...s.orgs.map(o => o.buildings));
+            body.append(section('Bereiche', bars(s.orgs.map(o => [`${ORG_ICONS[o.name] || ''} ${o.name}`, o.buildings,
+                `${fmt(o.buildings)} Geb. · ${fmt(o.personnel)} Pers. · ${fmt(o.vehicles)} Fzg.`]), max, 240)));
+        }
+        if (s.types.length) {
+            const list = el(doc, 'div', {});
+            for (const t of s.types) {
+                const details = el(doc, 'details', { style: 'margin:2px 0' },
+                    el(doc, 'summary', { style: 'cursor:pointer' }, `${t.caption}: ${fmt(t.count)}`,
+                        el(doc, 'span', { style: 'color:#526b7b' }, ` · ${fmt(t.personnel)} Personal · ${fmt(t.extensions)} Erweiterungen`)));
+                details.addEventListener('toggle', () => {
+                    if (!details.open || details.dataset.filled) return;
+                    details.dataset.filled = '1';
+                    const table = el(doc, 'table', { style: 'width:100%;border-collapse:collapse;font-size:12px;margin:4px 0 8px' },
+                        el(doc, 'tr', { style: 'text-align:left;color:#526b7b' }, ...['Name', 'Personal', 'Fahrzeuge', 'Erweiterungen'].map(h => el(doc, 'th', { style: 'padding:2px 4px' }, h))));
+                    for (const b of [...t.list].sort((a, b2) => a.caption.localeCompare(b2.caption, 'de'))) {
+                        table.append(el(doc, 'tr', { style: `border-top:1px solid #eef3f6${b.enabled ? '' : ';color:#98a2b3'}` },
+                            el(doc, 'td', { style: 'padding:2px 4px' }, el(doc, 'a', { href: `/buildings/${b.id}`, className: 'lightbox-open', onclick: () => doc.getElementById('lss-einsatzhelfer-stats')?.close() }, b.caption), b.enabled ? '' : ' (deaktiviert)'),
+                            el(doc, 'td', { style: 'padding:2px 4px' }, b.target ? `${fmt(b.personnel)} / ${fmt(b.target)}` : fmt(b.personnel)),
+                            el(doc, 'td', { style: 'padding:2px 4px' }, fmt(b.vehicles)),
+                            el(doc, 'td', { style: 'padding:2px 4px' }, fmt(b.extensions) + (b.building ? ` (+${b.building} im Bau)` : ''))));
+                    }
+                    details.append(table);
+                });
+                list.append(details);
+            }
+            body.append(section('🏢 Alle Gebäude nach Art (aufklappen für die Liste)', list));
+        }
+        const facts = [];
+        if (s.schools.length) facts.push(...s.schools.map(x => `🎓 ${x.caption}: ${fmt(x.count)} mit ${fmt(x.classrooms)} Klassenräumen`));
+        if (s.totals.beds) facts.push(`🛏️ Krankenhausbetten: ${fmt(s.totals.beds)}`);
+        if (s.totals.cells) facts.push(`🔒 Zellen: ${fmt(s.totals.cells)}`);
+        facts.push(`🧱 Erweiterungen fertig: ${fmt(s.totals.extensionsBuilt)}${s.totals.extensionsBuilding ? ` · im Bau: ${fmt(s.totals.extensionsBuilding)}` : ''}`);
+        if (s.totals.hiring) facts.push(`📣 Gebäude mit laufender Personalwerbung: ${fmt(s.totals.hiring)}`);
+        if (s.totals.small) facts.push(`🏠 Kleinwachen: ${fmt(s.totals.small)}`);
+        if (s.totals.disabled) facts.push(`⏸️ Deaktivierte Gebäude: ${fmt(s.totals.disabled)}`);
+        if (s.totals.shared) facts.push(`🤝 Für den Verband freigegeben: ${fmt(s.totals.shared)}`);
+        if (s.fun.biggest) facts.push(`🏆 Meistes Personal: ${s.fun.biggest.caption} (${fmt(s.fun.biggest.personnel)})`);
+        if (s.fun.mostVehicles) facts.push(`🚚 Meiste Fahrzeuge: ${s.fun.mostVehicles.caption} (${fmt(s.fun.mostVehicles.vehicles)})`);
+        if (s.stations) facts.push(`📊 Im Schnitt pro Wache: ${fmt(s.fun.avgPersonnel)} Personal, ${s.fun.vehiclesPerStation.toLocaleString('de-DE')} Fahrzeuge`);
+        body.append(section('✨ Schulen, Kapazitäten & Rekorde', el(doc, 'ul', { style: 'margin:0;padding-left:18px' }, ...facts.map(f => el(doc, 'li', {}, f)))));
+        if (s.vehicles.total) {
+            const entries = Object.entries(s.vehicles.status).sort((a, b) => Number(a[0]) - Number(b[0]));
+            const max = Math.max(...entries.map(([, n]) => n));
+            const color = fms => ({ 1: '#3a9d5d', 2: '#21713b', 3: '#e0a800', 4: '#d9480f', 5: '#c92a2a', 6: '#868e96' })[fms] || '#2f7fb0';
+            body.append(section('🚦 Fahrzeuge nach Status (gerade jetzt)', bars(entries.map(([fms, n]) =>
+                [`Status ${fms}${FMS_LABELS[fms] ? ` – ${FMS_LABELS[fms]}` : ''}`, n, `${fmt(n)} (${Math.round(n / s.vehicles.total * 100)} %)`, color(fms)]), max)));
+        }
+        if (s.daily) {
+            const max = Math.max(1, ...s.daily.categories.map(c => Math.abs(c.total)));
+            body.append(section('💶 Einnahmen & Ausgaben heute nach Bereich', s.daily.categories.length
+                ? bars(s.daily.categories.map(c => [c.name, c.total, `${c.total >= 0 ? '+' : ''}${fmt(c.total)}`, c.total >= 0 ? '#21713b' : '#b42318']), max)
+                : el(doc, 'p', { style: 'margin:0;color:#526b7b' }, 'Heute noch keine Buchungen.')));
+            if (s.daily.top.length) body.append(el(doc, 'p', { style: 'margin:6px 0 0;font-size:12px;color:#526b7b' },
+                `Top-Einnahmen: ${s.daily.top.map(r => `${r.desc} (${fmt(r.total)}${r.amount > 1 ? `, ${fmt(r.amount)}×` : ''})`).join(' · ')}`));
+        }
+    }
+
+    async function openStatistics(doc) {
+        const dialog = makeAaoDialog(doc, 'lss-einsatzhelfer-stats', '📊 Statistik');
+        dialog.style.width = '760px';
+        const body = el(doc, 'div', {}, el(doc, 'p', { style: 'color:#526b7b' }, 'Lade Daten aus dem Spiel …'));
+        const reload = el(doc, 'button', { type: 'button', style: 'padding:8px 12px;border:1px solid #a7bdcc;border-radius:6px;background:#f4f8fa;color:#173649;font:inherit;cursor:pointer' }, '↻ Aktualisieren');
+        const close = el(doc, 'button', { type: 'button', style: 'padding:8px 12px;border:1px solid #a7bdcc;border-radius:6px;background:#f4f8fa;color:#173649;font:inherit;cursor:pointer' }, 'Schließen');
+        dialog.append(el(doc, 'p', { style: 'margin:0 0 8px;color:#526b7b;font-size:12px' }, 'Nur Anzeige – liest deine Daten aus dem Spiel, ändert nichts.'),
+            body, el(doc, 'div', { style: 'display:flex;gap:8px;justify-content:flex-end;margin-top:16px' }, reload, close));
+        close.addEventListener('click', () => dialog.close());
+        const load = async () => {
+            reload.disabled = true;
+            try { renderStats(doc, body, await loadStatsData()); }
+            catch (error) { body.replaceChildren(el(doc, 'p', { style: 'color:#b42318' }, `Statistik konnte nicht geladen werden: ${error?.message || error}`)); }
+            finally { reload.disabled = false; }
+        };
+        reload.addEventListener('click', load);
+        dialog.showModal();
+        await load();
     }
 
     // ---- Menü „Einsatz-AAO“ ----
@@ -1723,7 +2075,7 @@
     // Nur für lokale Logiktests; im Browser wird nichts global veröffentlicht.
     if (typeof window === 'undefined') {
         module.exports = { readLssmMission, hasUnloadedCandidate, cargoApplied, cargoLabel, confirmCargo, requirements, requirementsDetailed, plan,
-            readTimedCache, writeTimedCache, trimMissions, trimVehicles, waitForAjax, hasBusyCandidate, openCargoRoles, cargoFallback, parseMissingVehicles, MISSING_LABELS, TRAILERS, classifyEventSignature, summarizeBackgroundResult, resolveEventKind, seasonEventKind, easterSunday, EVENT_KINDS, readSpeechRequests, readCustomAao, writeCustomAao, applyCustomAao, normalizeAaoEntry, AAO_KEY, isBadgeSignature, eventFingerprint, readEventIgnore, addEventIgnore, missionKey, TYPES, includeChance, checkboxId, vehicleState, scanVehicles, dispatchMode, accountProgress, belowThreshold, FIRE_THRESHOLDS, normalizeSettings, readSettings, writeSettings, resolvePatientCount, readMissionCache, waitForDOM };
+            readTimedCache, writeTimedCache, trimMissions, trimVehicles, waitForAjax, hasBusyCandidate, openCargoRoles, cargoFallback, parseMissingVehicles, MISSING_LABELS, TRAILERS, classifyEventSignature, summarizeBackgroundResult, resolveEventKind, seasonEventKind, easterSunday, EVENT_KINDS, readSpeechRequests, readCustomAao, writeCustomAao, applyCustomAao, normalizeAaoEntry, AAO_KEY, computeStats, parseDailyCredits, summarizeDaily, creditNumber, isBadgeSignature, eventFingerprint, readEventIgnore, addEventIgnore, missionKey, TYPES, includeChance, checkboxId, vehicleState, scanVehicles, dispatchMode, accountProgress, belowThreshold, FIRE_THRESHOLDS, normalizeSettings, readSettings, writeSettings, resolvePatientCount, readMissionCache, waitForDOM };
         return;
     }
     if (location.pathname === '/' && window.top === window) {
@@ -1814,7 +2166,7 @@
             const scene = sceneVehicleTypes(own);
             for (const item of parsed.items) {
                 const key = `missing:${item.label}`;
-                TYPES[key] = [`${item.label} (laut Meldung)`, item.types, item.types.filter(type => !TRAILERS.includes(type))];
+                TYPES[key] = [`${item.label} (laut Meldung)`, item.types, item.types.filter(type => !TRAILERS.includes(type) || isTowable(type))];
                 const here = scene.filter(type => item.types.includes(type)).length;
                 needed[key] = Math.max(needed[key] || 0, here + item.count);
             }
@@ -2094,6 +2446,9 @@
             queuedMissionId: v.queued_mission_id == null || Number(v.queued_mission_id) === 0 ? null : String(v.queued_mission_id),
             queueKnown: Object.hasOwn(v, 'queued_mission_id'),
             targetType: v.target_type, targetId: v.target_id == null ? null : String(v.target_id),
+            buildingId: v.building_id == null ? null : String(v.building_id),
+            tractiveId: v.tractive_vehicle_id == null ? null : String(v.tractive_vehicle_id),
+            tractiveRandom: v.tractive_random ?? null,
         }]));
     }
 
@@ -2340,7 +2695,13 @@
             if (currentPatientCount(matches[0]) !== patientCount) throw Error('Die Patientenzahl hat sich während der Berechnung geändert. Bitte erneut prüfen/alarmieren.');
             const assigned = assignedVehicles(own);
             const cargoInfo = result.chosen.filter(v => v.cargoRole).map(v => `GW-L ${v.id}: RC als ${TYPES[v.cargoRole][0]}`).join('\n');
-            const summary = Object.entries(needed).map(([k, n]) => `${n} × ${TYPES[k][0]}`).join('\n') + (cargoInfo ? `\nGW-L-Testplanung:\n${cargoInfo}` : '');
+            const byId = new Map(result.chosen.map(v => [v.id, v]));
+            const towInfo = result.chosen.filter(v => v.towedBy).map(v => {
+                const tractor = byId.get(v.towedBy);
+                return `${vehicleName(v)} ← gezogen von ${tractor ? vehicleName(tractor) : `Fzg. ${v.towedBy}`}`;
+            }).join('\n');
+            const summary = Object.entries(needed).map(([k, n]) => `${n} × ${TYPES[k][0]}`).join('\n') + (cargoInfo ? `\nGW-L-Testplanung:\n${cargoInfo}` : '') +
+                (towInfo ? `\nAnhänger mit Zugfahrzeug:\n${towInfo}` : '');
             const queuedCount = result.chosen.filter(v => v.mode === 'queued').length;
             const dispatchSummary = `${result.chosen.length - queuedCount} sofort, ${queuedCount} zur Weiteralarmierung nach dem aktuellen Einsatz`;
             const missingInfo = result.missing.length ? `\n\nNoch offen / später nachalarmieren:\n${result.missing.join('\n')}` : '';
